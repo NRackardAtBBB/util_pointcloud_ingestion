@@ -9,7 +9,6 @@ import os
 import re
 import shutil
 import time
-import csv
 from datetime import datetime
 from pathlib import Path
 from typing import Tuple, List, Dict, Optional
@@ -74,8 +73,8 @@ def is_supported_extension(filename: str, supported_exts: List[str]) -> bool:
 def is_valid_filename(filename: str, pattern: str) -> bool:
     """Validate filename against the point cloud naming convention.
     
-    Expected format: <Project Number>_<Date(YYMMDD)>_<Floor/Ext>_<Scope Area>
-    Example: 2586_251231_Floor 1_Wing P.las
+    Expected format: <Project Number>_<Date(YYMMDD)>_<Description>_<Scope Area>
+    Example: 2586_251231_First Floor_Wing P.las
     
     Args:
         filename: File name to validate (without path)
@@ -125,22 +124,30 @@ def flag_and_rename(path: Path, prefix: str = "RENAME_", append_ts_on_conflict: 
 def process_files_in_folder(
     folder: Path,
     supported_exts: List[str],
-    pattern: str,
-    mapping_csv: Optional[Path] = None
-) -> List[Dict[str, any]]:
-    """Process all files in folder: validate, rename invalid files, collect mappings.
+    pattern: str
+) -> bool:
+    """Process all files in folder: validate, rename invalid files.
     
     Args:
         folder: Folder containing files to process
         supported_exts: List of supported file extensions
         pattern: Regex pattern for filename validation
-        mapping_csv: Optional path to mapping CSV file
         
     Returns:
-        List of mapping dictionaries for valid files only
+        has_errors boolean
     """
-    mapping_records = []
-    processed_date = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    validation_errors = []
+    
+    # Define error file path - named to be visible
+    error_file_name = "! FIX FILENAME ERRORS.txt"
+    error_file_path = folder / error_file_name
+    
+    # Delete existing error file if it exists (cleanup from previous runs)
+    if error_file_path.exists():
+        try:
+            error_file_path.unlink()
+        except OSError:
+            pass
     
     # Iterate through all files in folder (non-recursive for now)
     for file_path in folder.iterdir():
@@ -149,63 +156,54 @@ def process_files_in_folder(
         
         filename = file_path.name
         
-        # Skip already flagged files
-        if filename.startswith('RENAME_') or filename.startswith('UNSUPPORTED_'):
-            print(f"    Skipping already flagged file: {filename}")
+        # Skip the error file itself
+        if filename == error_file_name:
+            continue
+        
+        # Check for previously flagged files
+        if filename.startswith('RENAME_'):
+            print(f"    Found flagged file: {filename}")
+            validation_errors.append(f"File: {filename}\nReason: File was previously flagged as invalid. Please remove 'RENAME_' prefix and correct the name.")
+            continue
+            
+        if filename.startswith('UNSUPPORTED_'):
+            print(f"    Found flagged file: {filename}")
+            validation_errors.append(f"File: {filename}\nReason: Extension was previously flagged as unsupported.")
             continue
         
         # Check extension support
         if not is_supported_extension(filename, supported_exts):
             print(f"    Unsupported extension: {filename}")
+            validation_errors.append(f"File: {filename}\nReason: Unsupported extension. Supported: {', '.join(supported_exts)}")
             new_path = flag_and_rename(file_path, prefix="UNSUPPORTED_")
             print(f"      Flagged as: {new_path.name}")
             continue
         
         # Validate filename
         if is_valid_filename(filename, pattern):
-            # Valid file - add to mapping
-            mapping_records.append({
-                'original_path': str(file_path),
-                'new_path': str(file_path),  # Same as original since valid
-                'folder': folder.name,
-                'processed_date': processed_date,
-                'naming_flag': 'OK'
-            })
             print(f"    Valid: {filename}")
         else:
             # Invalid filename - flag it
             print(f"    Invalid filename: {filename}")
+            validation_errors.append(f"File: {filename}\nReason: Invalid filename format.\nExpected: [Project Number]_[Date YYMMDD]_[Description]_[Scope Area].[ext]")
             new_path = flag_and_rename(file_path, prefix="RENAME_")
             print(f"      Flagged as: {new_path.name}")
-            # Do NOT add to mapping records
     
-    # Write mapping records to CSV if provided
-    if mapping_records and mapping_csv:
-        write_mapping_csv(mapping_records, mapping_csv)
+    has_errors = len(validation_errors) > 0
     
-    return mapping_records
-
-
-def write_mapping_csv(mapping_records: List[Dict[str, any]], csv_path: Path):
-    """Write file mapping records to CSV in append mode.
+    # Create validation error file if issues were found
+    if has_errors:
+        try:
+            with open(error_file_path, 'w') as f:
+                f.write("ACTION REQUIRED: FILENAME ERRORS FOUND\n")
+                f.write("======================================\n")
+                f.write("These files will NOT be processed until corrected.\n\n")
+                f.write("\n\n".join(validation_errors))
+                f.write("\n\nPlease rename these files to match the convention and wait for the next scan.")
+        except OSError as e:
+            print(f"    Warning: Could not create validation error file: {e}")
     
-    Args:
-        mapping_records: List of mapping dictionaries
-        csv_path: Path to CSV file
-    """
-    file_exists = csv_path.exists()
-    
-    with open(csv_path, 'a', newline='', encoding='utf-8') as f:
-        fieldnames = ['original_path', 'new_path', 'folder', 'processed_date', 'naming_flag']
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        
-        # Write header only if file is new
-        if not file_exists:
-            writer.writeheader()
-        
-        writer.writerows(mapping_records)
-    
-    print(f"    Wrote {len(mapping_records)} mapping records to CSV.")
+    return has_errors
 
 
 def get_folder_files(folder_path: Path) -> List[Dict[str, any]]:
@@ -386,18 +384,19 @@ def process_folders(config: dict):
         supported_exts = config.get('supported_extensions', ['las', 'laz', 'pcd', 'ply', 'xyz', 'rcp', 'rcs'])
         file_naming_pattern = config.get('file_naming_pattern', r'^(?P<project>\d{4})_(?P<date>\d{6})_(?P<floor>(?:Floor\s*\d+|Exterior|Basement))(?:_(?P<scope>.+))?$')
         
-        # Determine mapping CSV path
-        mapping_csv_config = config.get('file_mapping_csv')
-        if mapping_csv_config:
-            mapping_csv = Path(mapping_csv_config)
-        else:
-            # Default to destination directory
-            mapping_csv = destination_dir / 'file_mappings.csv'
-        
         print(f"  Validating files...")
-        mapping_records = process_files_in_folder(folder, supported_exts, file_naming_pattern, mapping_csv)
-        print(f"  Validated: {len(mapping_records)} files passed naming convention.")
+        has_errors = process_files_in_folder(
+            folder, 
+            supported_exts, 
+            file_naming_pattern
+        )
         
+        if has_errors:
+            print(f"  SKIPPING MOVE: Folder contains invalid files. See '! FIX FILENAME ERRORS.txt' in the folder.")
+            continue
+        
+        print(f"  Files check passed.")
+            
         # Get all files in the folder (after validation/renaming)
         files_info = get_folder_files(folder)
         print(f"  Found {len(files_info)} total files in folder.")

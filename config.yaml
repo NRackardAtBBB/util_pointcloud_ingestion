@@ -30,10 +30,6 @@ supported_extensions:
   - rcs
 
 # File naming convention pattern
-# Expected format: <Project Number>_<Date(YYMMDD)>_<Floor/Ext>_<Scope Area>
-# Examples: "2586_251231_Floor 1_Wing P.las", "2635_240502_Exterior.laz"
-file_naming_pattern: "^(?P<project>\\d{4})_(?P<date>\\d{6})_(?P<floor>(?:Floor\\s*\\d+|Exterior|Basement))(?:_(?P<scope>.+))?$"
-
-# Path to file mapping CSV (tracks renamed/moved files)
-# If not specified, defaults to <destination_dir>/file_mappings.csv
-file_mapping_csv: null
+# Expected format: <Project Number>_<Date(YYMMDD)>_<Description/Location>_<Scope Area>
+# Examples: "2586_251231_First Floor_Wing P.las", "2635_240502_Exterior Scan.laz", "2954.13_260316_Exterior.laz"
+file_naming_pattern: "^(?P<project>\\d{4}(?:\\.\\d{2})?)_(?P<date>\\d{6})_(?P<description>[^_]+)(?:_(?P<scope>.+))?$"
