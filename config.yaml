@@ -7,7 +7,10 @@ source_dir: "F:\\_POINT CLOUD INBOX"
 destination_dir: "F:\\_Project Point Cloud Files"
 
 # Path to the Excel log file
-excel_log_path: "F:\\Point Cloud Log.xlsx"
+excel_log_path: "F:\\_Admin\\Log - Project Point Clouds.xlsx"
+
+# Path to the text log file
+log_file_path: "ingestion.log"
 
 # Retry settings for Excel file access
 retry_attempts: 10

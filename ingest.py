@@ -9,12 +9,25 @@ import os
 import re
 import shutil
 import time
+import logging
 from datetime import datetime
 from pathlib import Path
 from typing import Tuple, List, Dict
 import yaml
 import pandas as pd
 from openpyxl import load_workbook, Workbook
+
+
+def setup_logging(log_file: str):
+    """Configure logging to file and console."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s - %(levelname)s - %(message)s',
+        handlers=[
+            logging.FileHandler(log_file),
+            logging.StreamHandler()
+        ]
+    )
 
 
 def load_config(config_path: str = "config.yaml") -> dict:
@@ -82,7 +95,7 @@ def get_folder_files(folder_path: Path) -> List[Dict[str, any]]:
 
 def move_folder(source: Path, destination_root: Path) -> Path:
     """
-    Move folder to destination directory.
+    Move folder to destination directory, merging if it already exists.
     
     Args:
         source: Source folder path
@@ -93,13 +106,47 @@ def move_folder(source: Path, destination_root: Path) -> Path:
     """
     dest_path = destination_root / source.name
     
-    # Check if destination already exists
-    if dest_path.exists():
-        # Add timestamp to avoid conflicts
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        dest_path = destination_root / f"{source.name}_{timestamp}"
+    if not dest_path.exists():
+        shutil.move(str(source), str(dest_path))
+        return dest_path
+        
+    # If destination exists, merge contents
+    logging.info(f"Destination folder exists. Merging contents into: {dest_path}")
     
-    shutil.move(str(source), str(dest_path))
+    for item in source.rglob('*'):
+        if item.is_file():
+            # Calculate relative path to maintain structure
+            rel_path = item.relative_to(source)
+            target_file = dest_path / rel_path
+            
+            # Ensure parent directory exists in destination
+            target_file.parent.mkdir(parents=True, exist_ok=True)
+            
+            # Handle file conflicts
+            if target_file.exists():
+                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                stem = target_file.stem
+                suffix = target_file.suffix
+                new_name = f"{stem}_{timestamp}{suffix}"
+                target_file = target_file.parent / new_name
+                logging.info(f"  File conflict: Renaming {item.name} to {new_name}")
+            
+            shutil.move(str(item), str(target_file))
+    
+    # Clean up empty source directories
+    # We need to delete from bottom up
+    for item in sorted(source.rglob('*'), key=lambda p: len(p.parts), reverse=True):
+        if item.is_dir():
+            try:
+                item.rmdir()
+            except OSError:
+                pass # Not empty
+    
+    try:
+        source.rmdir()
+    except OSError:
+        pass
+        
     return dest_path
 
 
@@ -130,15 +177,15 @@ def log_to_excel(data: List[Dict[str, any]], excel_path: str, retry_attempts: in
             with pd.ExcelWriter(excel_path, engine='openpyxl', mode='w') as writer:
                 combined_df.to_excel(writer, index=False, sheet_name='Processing Log')
             
-            print(f"Successfully logged {len(data)} entries to Excel.")
+            logging.info(f"Successfully logged {len(data)} entries to Excel.")
             return
             
         except PermissionError as e:
             if attempt < retry_attempts - 1:
-                print(f"Excel file is locked. Retry {attempt + 1}/{retry_attempts} in {retry_delay} seconds...")
+                logging.warning(f"Excel file is locked. Retry {attempt + 1}/{retry_attempts} in {retry_delay} seconds...")
                 time.sleep(retry_delay)
             else:
-                print(f"ERROR: Could not write to Excel after {retry_attempts} attempts. File may be open.")
+                logging.error(f"ERROR: Could not write to Excel after {retry_attempts} attempts. File may be open.")
                 raise e
 
 
@@ -160,7 +207,7 @@ def get_processed_folders(excel_path: str) -> set:
         if 'Folder Name' in df.columns:
             return set(df['Folder Name'].unique())
     except Exception as e:
-        print(f"Warning: Could not read existing log: {e}")
+        logging.warning(f"Warning: Could not read existing log: {e}")
     
     return set()
 
@@ -181,65 +228,51 @@ def process_folders(config: dict):
     
     # Ensure directories exist
     if not source_dir.exists():
-        print(f"ERROR: Source directory does not exist: {source_dir}")
+        logging.error(f"ERROR: Source directory does not exist: {source_dir}")
         return
     
     destination_dir.mkdir(parents=True, exist_ok=True)
-    
-    # Get already processed folders
-    processed_folders = get_processed_folders(excel_path)
-    print(f"Found {len(processed_folders)} already processed folders in log.")
     
     # Get all subfolders in source directory
     subfolders = [f for f in source_dir.iterdir() if f.is_dir()]
     
     if not subfolders:
-        print("No subfolders found in source directory.")
+        logging.info("No subfolders found in source directory.")
         return
     
-    print(f"Found {len(subfolders)} subfolders to process.")
+    logging.info(f"Found {len(subfolders)} subfolders to process.")
     
     # Process each subfolder
     for folder in subfolders:
         folder_name = folder.name
         
-        # Skip if already processed
-        if folder_name in processed_folders:
-            print(f"Skipping '{folder_name}' - already processed.")
-            continue
-        
-        # Skip if already exists in destination
-        if (destination_dir / folder_name).exists():
-            print(f"Skipping '{folder_name}' - already exists in destination.")
-            continue
-        
-        print(f"\nProcessing folder: {folder_name}")
+        logging.info(f"Processing folder: {folder_name}")
         
         # Validate and normalize name
         normalized_name, flag = normalize_folder_name(folder_name, pattern)
         
         if flag == 'X':
-            print(f"  WARNING: Folder name does not match convention. Flagged with 'X'.")
+            logging.warning(f"  WARNING: Folder name does not match convention. Flagged with 'X'.")
         else:
-            print(f"  Name validated: OK")
+            logging.info(f"  Name validated: OK")
         
         # Rename folder if normalized name is different
         if normalized_name != folder_name:
             new_folder_path = folder.parent / normalized_name
             folder.rename(new_folder_path)
             folder = new_folder_path
-            print(f"  Renamed to: {normalized_name}")
+            logging.info(f"  Renamed to: {normalized_name}")
         
         # Get all files in the folder
         files_info = get_folder_files(folder)
-        print(f"  Found {len(files_info)} files in folder.")
+        logging.info(f"  Found {len(files_info)} files in folder.")
         
         # Move folder to destination
         try:
             moved_path = move_folder(folder, destination_dir)
-            print(f"  Moved to: {moved_path}")
+            logging.info(f"  Moved to: {moved_path}")
         except Exception as e:
-            print(f"  ERROR: Could not move folder: {e}")
+            logging.error(f"  ERROR: Could not move folder: {e}")
             continue
         
         # Prepare log data
@@ -270,35 +303,43 @@ def process_folders(config: dict):
         # Write to Excel log
         try:
             log_to_excel(log_data, excel_path, retry_attempts, retry_delay)
-            print(f"  Logged to Excel successfully.")
+            logging.info(f"  Logged to Excel successfully.")
         except Exception as e:
-            print(f"  ERROR: Could not log to Excel: {e}")
+            logging.error(f"  ERROR: Could not log to Excel: {e}")
 
 
 def main():
     """Main entry point for the script."""
-    print("="*60)
-    print("Folder Ingestion Script")
-    print(f"Started at: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    print("="*60)
-    
     try:
         # Load configuration
         config = load_config()
-        print(f"\nConfiguration loaded:")
-        print(f"  Source: {config['source_dir']}")
-        print(f"  Destination: {config['destination_dir']}")
-        print(f"  Log: {config['excel_log_path']}")
+        
+        # Setup logging
+        log_file = config.get('log_file_path', 'ingestion.log')
+        setup_logging(log_file)
+        
+        logging.info("="*60)
+        logging.info("Folder Ingestion Script")
+        logging.info("="*60)
+        
+        logging.info("Configuration loaded:")
+        logging.info(f"  Source: {config['source_dir']}")
+        logging.info(f"  Destination: {config['destination_dir']}")
+        logging.info(f"  Log: {config['excel_log_path']}")
         
         # Process folders
         process_folders(config)
         
-        print("\n" + "="*60)
-        print("Processing complete.")
-        print("="*60)
+        logging.info("="*60)
+        logging.info("Processing complete.")
+        logging.info("="*60)
         
     except Exception as e:
-        print(f"\nFATAL ERROR: {e}")
+        # If logging is not yet set up, print to stderr, otherwise log error
+        if logging.getLogger().hasHandlers():
+            logging.critical(f"FATAL ERROR: {e}", exc_info=True)
+        else:
+            print(f"FATAL ERROR: {e}")
         raise
 
 
